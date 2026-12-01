@@ -1,6 +1,6 @@
 // Daily Cadence service worker: offline support.
 // Bump VERSION whenever you upload new app files so phones pick up the update.
-const VERSION = 'dc-v1';
+const VERSION = 'dc-v2';
 const FILES = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest',
   './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
