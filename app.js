@@ -97,7 +97,7 @@ function defaults() {
         { label: 'Espresso shot', mg: 65 }, { label: 'Soda', mg: 35 }, { label: 'Tea', mg: 45 }
       ]
     },
-    habits: [], days: {}, todos: [], goals: [], reviews: {}, timer: null
+    habits: [], days: {}, todos: [], goals: [], reviews: {}, timer: null, routine: null
   };
 }
 function seed() {
@@ -967,6 +967,219 @@ function goalSheet(id) {
     ${g ? `<div class="sheet-actions">${g.done ? `<button class="btn ghost" data-act="goalUndone" data-id="${g.id}">Reopen</button>` : ''}<button class="btn danger" data-act="delGoal" data-id="${g.id}">Delete goal</button></div>` : ''}`);
 }
 
+/* ---------- ROUTINE (fixed daily blocks + 30-day calendar) ----------
+   S.routine = { start, len, free: [dow], blocks: [{ id, name, emoji, time, mins, days, min, habitId, from, to }] }
+   S.days[k].rt  = { blockId: 'full' | 'min' }     what got done
+   S.days[k].rtt = { blockId: 'HH:MM' }            moved to a different time, that day only
+   S.days[k].rtp = { blockId: { v } }              linked habit's value before the block checked it off */
+const RT = () => S.routine;
+const rtEnd = () => addDays(RT().start, RT().len - 1);
+const rtMin = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m + (h < S.settings.rollover ? 1440 : 0); };
+const rtNow = () => { const d = new Date(); return rtMin(d.getHours() + ':' + d.getMinutes()); };
+const rtClock = m => { const h = Math.floor(m / 60) % 24, mm = m % 60; return `${h % 12 || 12}:${String(mm).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+const rtLen = m => m >= 60 ? `${Math.floor(m / 60)}h${m % 60 ? ' ' + m % 60 + 'm' : ''}` : `${m}m`;
+const rtLive = b => !b.to;
+const rtTime = (b, k) => S.days[k]?.rtt?.[b.id] || b.time;
+const rtLog = (b, k) => S.days[k]?.rt?.[b.id] || null;
+function rtOn(k) {
+  const r = RT(); if (!r || k < r.start || k > rtEnd()) return [];
+  return r.blocks.filter(b => b.from <= k && (!b.to || k < b.to) && b.days.includes(dow(k))).sort((a, b) => rtMin(rtTime(a, k)) - rtMin(rtTime(b, k)));
+}
+function rtState(b, k) {
+  const v = rtLog(b, k), t = todayKey(); if (v) return v;
+  if (k < t) return 'miss';
+  if (k > t) return 'next';
+  const s = rtMin(rtTime(b, k)), n = rtNow();
+  return n < s ? 'next' : n < s + b.mins ? 'now' : 'late';
+}
+const rtCanMark = k => k === todayKey() || k === addDays(todayKey(), -1);
+function rtTotals() {
+  const t = todayKey(), o = { due: 0, full: 0, min: 0, per: {} };
+  for (let i = 0; i < RT().len; i++) {
+    const k = addDays(RT().start, i); if (k > t) break;
+    rtOn(k).forEach(b => {
+      const v = rtLog(b, k); if (k === t && !v) return;
+      const p = o.per[b.name] ||= { emoji: b.emoji, due: 0, kept: 0 };
+      o.due++; p.due++; if (v) { o[v]++; p.kept++; }
+    });
+  }
+  o.kept = o.full + o.min; return o;
+}
+function rtNextMonday() { let k = todayKey(); while (dow(k) !== 1) k = addDays(k, 1); return k; }
+function rtCreate(starter) {
+  const start = rtNextMonday(), study = S.habits.find(h => !h.archivedOn && /cyber|security/i.test(h.name) && ['check', 'timer'].includes(h.type));
+  const mk = (name, emoji, time, mins, days, min, habitId = '') => ({ id: uid(), name, emoji, time, mins, days, min, habitId, from: start });
+  S.routine = { start, len: 30, free: starter ? [5, 6, 0] : [], blocks: starter ? [
+    mk('Trading practice', '📈', '08:15', 60, [1, 2, 3, 4], 'Review 1 chart or past trade'),
+    mk('Security+', '🛡️', '09:30', 45, [1, 2, 3, 4], '10 practice questions', study?.id),
+    mk('Weekly review', '📝', '19:00', 30, [0], 'Write one thing to change'),
+    mk('Read', '📖', '22:30', 20, [0, 1, 2, 3, 4, 5, 6], '2 pages')
+  ] : [] };
+}
+function rtMark(b, k, v, el) {
+  if (!rtCanMark(k)) { toast(k > todayKey() ? "That day isn't here yet." : 'Older days are locked.'); return; }
+  const before = snap(k), d = dayRec(k), h = habitById(b.habitId), was = rtLog(b, k);
+  d.rt ||= {};
+  if (v) d.rt[b.id] = v; else delete d.rt[b.id];
+  // Only the full block counts for the linked habit. Undoing puts the old value back.
+  if (h && scheduledOn(h, k)) {
+    if (v === 'full' && was !== 'full' && !isDone(h, k)) {
+      (d.rtp ||= {})[b.id] = { v: hRec(h, k)?.v ?? null };
+      hSet(h, k, { v: h.type === 'timer' ? Math.max(hRec(h, k)?.v || 0, b.mins, h.target) : true });
+    } else if (v !== 'full' && d.rtp?.[b.id]) { hSet(h, k, { v: d.rtp[b.id].v }); delete d.rtp[b.id]; }
+  }
+  const list = rtOn(k), all = v && !was && list.every(x => rtLog(x, k));
+  afterChange(before, k, { sound: v === 'full' ? 'critical' : v ? 'nice' : 'undo', el, burst: !!v, color: cssVar('--accent') });
+  if (all) setTimeout(() => { sfx('win'); toast('✅ Routine done. The rest of the day is yours.', 'lvl'); }, 500);
+}
+const RT_TXT = { full: 'Done', min: 'Minimum done', miss: 'Missed', next: '', now: 'Now', late: 'Overdue' };
+function rtBlock(b, k) {
+  const st = rtState(b, k), s = rtMin(rtTime(b, k)), done = st === 'full' || st === 'min', can = rtCanMark(k), moved = S.days[k]?.rtt?.[b.id];
+  return `<div class="rt-row ${st}"><div class="rt-t">${rtClock(s)}<small>${rtLen(b.mins)}</small></div>
+    <div class="rt-b"><div class="row" data-act="rtSheet" data-b="${b.id}" data-k="${k}"><span class="rt-e">${esc(b.emoji)}</span><div class="grow"><div class="rt-n">${esc(b.name)}</div>
+      ${RT_TXT[st] || moved ? `<div class="rt-s">${[RT_TXT[st], moved ? 'moved from ' + rtClock(rtMin(b.time)) : ''].filter(Boolean).join(' · ')}</div>` : ''}</div>
+      ${done && can ? `<button class="btn ghost sm" data-act="rtMark" data-b="${b.id}" data-k="${k}" data-v="">Undo</button>` : ''}</div>
+      ${!done && can ? `<div class="rt-a"><button class="btn sm" data-act="rtMark" data-b="${b.id}" data-k="${k}" data-v="full">✓ Did it</button>${b.min ? `<button class="btn ghost sm" data-act="rtMark" data-b="${b.id}" data-k="${k}" data-v="min">Minimum: ${esc(b.min)}</button>` : ''}</div>` : ''}</div></div>`;
+}
+function rtAgenda(k) {
+  const list = rtOn(k); let out = '', end = null;
+  list.forEach(b => {
+    const s = rtMin(rtTime(b, k));
+    if (end != null && s - end >= 60) out += `<div class="rt-gap">${rtLen(s - end)} open</div>`;
+    out += rtBlock(b, k); end = Math.max(end ?? 0, s + b.mins);
+  });
+  return out || '<div class="empty">Nothing scheduled. Enjoy it.</div>';
+}
+function rtCalendar(sel) {
+  const r = RT(), t = todayKey(), first = weekStartOf(r.start), n = Math.ceil((diffDays(first, rtEnd()) + 1) / 7) * 7;
+  let out = `<div class="rt-cal">${orderedDows().map(d => `<span class="h">${DOW[d]}</span>`).join('')}`;
+  for (let i = 0; i < n; i++) {
+    const k = addDays(first, i), inn = k >= r.start && k <= rtEnd(), d = parseKey(k);
+    if (!inn) { out += '<span></span>'; continue; }
+    const list = rtOn(k), kept = list.filter(b => rtLog(b, k)).length;
+    out += `<button class="${k === sel ? 'sel' : ''} ${k === t ? 'today' : ''} ${r.free.includes(dow(k)) ? 'free' : ''}" data-act="rtDay" data-k="${k}" aria-label="${fmtDate(k, true)}, ${kept} of ${list.length} done"><span class="n">${d.getDate() === 1 || i === 0 || k === r.start ? `<small>${MON[d.getMonth()]}</small>` : ''}${d.getDate()}</span><span class="segs">${list.map(b => { const s = rtState(b, k); return `<i class="${s === 'now' || s === 'late' ? 'next' : s}"></i>`; }).join('')}</span></button>`;
+  }
+  return out + `</div><div class="rt-leg"><span><i class="full"></i>Done</span><span><i class="min"></i>Minimum</span><span><i class="miss"></i>Missed</span><span><i class="next"></i>To do</span>${r.free.length ? '<span><i class="fr"></i>Free day</span>' : ''}</div>`;
+}
+VIEWS.routine = () => {
+  const r = RT(), t = todayKey();
+  if (!r) return `<div class="sub">Routine</div><h1>Your 30-day routine</h1>
+    <div class="card mt"><h3>Set times for the things you have to do</h3><div class="sub" style="line-height:1.5">Each block gets a time, a length, and a small minimum for rough days. The 30-day calendar shows what you kept and what you missed.</div>
+    <button class="btn block mt" data-act="rtNew" data-v="1">Use the starter routine</button><div class="sub small" style="margin:6px 0 12px">Trading, Security+, reading and a weekly review. You can change all of it.</div>
+    <button class="btn ghost block" data-act="rtNew" data-v="">Start blank</button></div>`;
+  const over = t > rtEnd(), ahead = t < r.start;
+  let k = UI.rtDay || t; if (k < r.start) k = r.start; if (k > rtEnd()) k = rtEnd();
+  const T = rtTotals(), list = rtOn(k), kept = list.filter(b => rtLog(b, k)).length, free = r.free.includes(dow(k));
+  const head = over ? '30 days finished' : ahead ? `Starts ${fmtDate(r.start, true)}` : `Day ${diffDays(r.start, t) + 1} of ${r.len}`;
+  const late = !over && !ahead ? rtOn(t).filter(b => rtState(b, t) === 'late') : [];
+  return `<div class="row between"><div><div class="sub">Routine</div><h1>${over ? head.replace('30', r.len) : head}</h1></div><button class="btn ghost sm" data-act="rtEdit">Edit</button></div>
+    ${late.length && k !== t ? `<div class="banner bad mt">${late.length} overdue today. <button class="btn sm" data-act="rtDay" data-k="${t}">Go to today</button></div>` : ''}
+    ${over ? `<div class="card mt"><h3>You kept ${T.kept} of ${T.due} blocks</h3><div class="sub">${T.full} full, ${T.min} minimum.</div><button class="btn block mt" data-act="rtAgain">Run another ${r.len} days</button></div>` : ''}
+    <div class="row between rt-h"><h2>${k === t ? 'Today' : fmtDate(k, true)}${free ? ' <span class="chip">Free day</span>' : ''}</h2><span class="sub">${list.length ? `${kept} of ${list.length} done` : ''}</span></div>
+    ${rtAgenda(k)}
+    ${k !== t && !ahead && !over ? `<button class="btn ghost sm" data-act="rtDay" data-k="${t}">Back to today</button>` : ''}
+    <h2>${r.len}-day calendar</h2><div class="card">${rtCalendar(k)}</div>
+    ${T.due ? `<div class="card"><h3>Kept so far: ${T.kept} of ${T.due}</h3>${Object.entries(T.per).map(([n, p]) => `<div class="list-item"><span>${esc(p.emoji)}</span><span class="grow">${esc(n)}</span><b>${p.kept}/${p.due}</b></div>`).join('')}</div>` : ''}
+    <div class="card"><h3>Reminders</h3><div class="sub">Add every block to your calendar app, with an alert 10 minutes before.</div><button class="btn ghost block mt" data-act="rtRemind">Set up calendar alerts</button></div>`;
+};
+function rtSheet(bid, k) {
+  const b = RT().blocks.find(x => x.id === bid), st = rtState(b, k), h = habitById(b.habitId);
+  openSheet(`<h2>${esc(b.emoji)} ${esc(b.name)}</h2><div class="sub">${fmtDate(k, true)} · ${rtClock(rtMin(rtTime(b, k)))} · ${rtLen(b.mins)}</div>
+    ${b.min ? `<div class="card mt"><b>Rough day?</b> <span class="sub">Do the minimum: ${esc(b.min)}.</span></div>` : ''}
+    ${h ? `<div class="sub mt">Finishing the full block also checks off “${esc(h.name)}”.</div>` : ''}
+    ${k >= todayKey() && st !== 'full' && st !== 'min' ? `<label class="f">Something came up? Move it, this day only</label><div class="row"><input id="rt-mv" type="time" value="${rtTime(b, k)}"><button class="btn" data-act="rtMove" data-b="${b.id}" data-k="${k}">Move</button></div>` : ''}
+    <div class="sheet-actions">${rtLive(b) ? `<button class="btn ghost" data-act="rtBlock" data-b="${b.id}">Edit block</button>` : ''}<button class="btn" data-act="closeSheet">Close</button></div>`);
+}
+function rtEditSheet() {
+  const re = () => {
+    const r = RT(), begun = todayKey() >= r.start;
+    $('#sheet').innerHTML = `<div class="grab"></div><h2>Edit routine</h2>
+      ${begun ? `<div class="sub">Started ${fmtDate(r.start, true)}, ends ${fmtDate(rtEnd(), true)}</div>` : `<label class="f">Start date</label><input type="date" data-bind="rtStart" min="${todayKey()}" value="${r.start}">`}
+      <label class="f">Blocks</label><div class="card">${r.blocks.filter(rtLive).sort((a, b) => rtMin(a.time) - rtMin(b.time)).map(b => `<div class="mh" data-act="rtBlock" data-b="${b.id}"><span class="em">${esc(b.emoji)}</span><div class="grow"><div>${esc(b.name)}</div><span class="sub small">${rtClock(rtMin(b.time))} · ${rtLen(b.mins)} · ${b.days.length === 7 ? 'every day' : orderedDows().filter(d => b.days.includes(d)).map(d => DOW[d]).join(' ')}</span></div><span class="muted">›</span></div>`).join('') || '<div class="empty">No blocks yet.</div>'}
+        <button class="btn ghost block mt" data-act="rtBlock">＋ Add block</button></div>
+      <label class="f">Free days</label><div class="sub mb">Days you keep for people and rest. They're marked on the calendar.</div><div class="daypick">${orderedDows().map(d => `<button class="${r.free.includes(d) ? 'on' : ''}" data-act="rtFree" data-v="${d}">${DOW[d].slice(0, 2)}</button>`).join('')}</div>
+      <div class="sheet-actions"><button class="btn danger" data-act="rtDelete">Delete routine</button><button class="btn" data-act="closeSheet">Done</button></div>`;
+  };
+  openSheet('', { re }); re();
+}
+function rtBlockSheet(bid) {
+  const src = bid ? RT().blocks.find(b => b.id === bid) : null;
+  const h = src ? JSON.parse(JSON.stringify(src)) : { id: uid(), name: '', emoji: '🎯', time: '18:00', mins: 30, days: [1, 2, 3, 4, 5], min: '', habitId: '' };
+  const re = () => {
+    const links = S.habits.filter(x => !x.archivedOn && ['check', 'timer'].includes(x.type));
+    $('#sheet').innerHTML = `<div class="grab"></div><h2>${src ? 'Edit block' : 'New block'}</h2>
+      <label class="f">Name</label><input data-ed="name" value="${esc(h.name)}" placeholder="e.g. Practice guitar">
+      <div class="row"><div class="grow"><label class="f">Time</label><input type="time" data-ed="time" value="${h.time}"></div><div class="grow"><label class="f">Minutes</label><input type="number" inputmode="numeric" data-ed="mins" value="${h.mins}"></div></div>
+      <label class="f">Days</label><div class="daypick">${orderedDows().map(d => `<button class="${h.days.includes(d) ? 'on' : ''}" data-act="rtBDay" data-v="${d}">${DOW[d].slice(0, 2)}</button>`).join('')}</div>
+      <label class="f">Minimum for a rough day</label><input data-ed="min" value="${esc(h.min)}" placeholder="e.g. 5 minutes">
+      <label class="f">Also check off this habit</label><select data-ed="habitId"><option value="">None</option>${links.map(x => `<option value="${x.id}" ${h.habitId === x.id ? 'selected' : ''}>${esc(x.emoji)} ${esc(x.name)}</option>`).join('')}</select>
+      <label class="f">Icon</label><div class="emoji-grid">${EMOJIS.map(e => `<button class="${h.emoji === e ? 'on' : ''}" data-act="edSet" data-f="emoji" data-v="${e}">${e}</button>`).join('')}</div>
+      <div class="sheet-actions">${src ? '<button class="btn danger" data-act="rtBDel">Remove</button>' : '<button class="btn ghost" data-act="rtEdit">Cancel</button>'}<button class="btn" data-act="rtBSave">Save</button></div>`;
+  };
+  openSheet('', { re, h, src }); re();
+}
+/* Calendar file with repeating events and alerts. Works with Apple and Google Calendar. */
+function rtIcs() {
+  const r = RT(), t = todayKey(), first = t > r.start ? t : r.start, D = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+  const x = s => String(s).replace(/[\\;,]/g, '\\$&').replace(/\r?\n/g, '\\n'), p = n => String(n).padStart(2, '0');
+  const at = (k, m) => `${addDays(k, Math.floor(m / 1440)).replace(/-/g, '')}T${p(Math.floor(m % 1440 / 60))}${p(m % 60)}00`;
+  const stamp = new Date().toISOString().replace(/[-:]|\.\d+/g, '');
+  const out = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Daily Cadence//Routine//EN', 'CALSCALE:GREGORIAN'];
+  r.blocks.filter(rtLive).forEach(b => {
+    let k = first; while (k <= rtEnd() && !b.days.includes(dow(k))) k = addDays(k, 1);
+    if (k > rtEnd()) return;
+    const s = rtMin(b.time), sh = Math.floor(s / 1440);
+    out.push('BEGIN:VEVENT', `UID:${b.id}-${r.start}@daily-cadence`, `DTSTAMP:${stamp}`, `SEQUENCE:${Math.floor(Date.now() / 60000) % 1e8}`, `DTSTART:${at(k, s)}`, `DURATION:PT${b.mins}M`,
+      `RRULE:FREQ=WEEKLY;BYDAY=${b.days.map(d => D[(d + sh) % 7]).join(',')};UNTIL=${at(rtEnd(), 1439 + sh * 1440)}`,
+      `SUMMARY:${x(b.emoji + ' ' + b.name)}`, ...(b.min ? [`DESCRIPTION:${x('Rough day? Minimum: ' + b.min)}`] : []),
+      'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${x(b.name)}`, 'TRIGGER:-PT10M', 'END:VALARM', 'END:VEVENT');
+  });
+  return out.concat('END:VCALENDAR', '').join('\r\n');
+}
+async function rtShareIcs() {
+  const blob = new Blob([rtIcs()], { type: 'text/calendar' }), name = 'daily-cadence-routine.ics';
+  try {
+    const f = new File([blob], name, { type: 'text/calendar' });
+    if (navigator.canShare && navigator.canShare({ files: [f] }) && /iPhone|iPad|Android/i.test(navigator.userAgent)) { await navigator.share({ files: [f] }); return; }
+  } catch (e) { if (e.name === 'AbortError') return; }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+const ACT_RT = {
+  rtNew: el => { rtCreate(!!el.dataset.v); save(); render(false); rtEditSheet(); },
+  rtDay: el => { UI.rtDay = el.dataset.k; render(false); window.scrollTo(0, 0); },
+  rtMark: el => rtMark(RT().blocks.find(b => b.id === el.dataset.b), el.dataset.k, el.dataset.v || null, el),
+  rtSheet: el => rtSheet(el.dataset.b, el.dataset.k),
+  rtMove: el => { const v = $('#rt-mv').value, k = el.dataset.k, b = RT().blocks.find(x => x.id === el.dataset.b); if (!v) return; const d = dayRec(k); d.rtt ||= {}; if (v === b.time) delete d.rtt[b.id]; else d.rtt[b.id] = v; save(); sfx('tap'); closeSheet(); toast(`Moved to ${rtClock(rtMin(v))}`); },
+  rtEdit: () => rtEditSheet(),
+  rtBlock: el => rtBlockSheet(el.dataset.b),
+  rtFree: el => { const d = +el.dataset.v, r = RT(); r.free = r.free.includes(d) ? r.free.filter(x => x !== d) : [...r.free, d]; save(); refreshSheet(); },
+  rtBDay: el => { readEd(); const d = +el.dataset.v, h = SHEET.h; h.days = h.days.includes(d) ? h.days.filter(x => x !== d) : [...h.days, d]; refreshSheet(); },
+  rtBSave: () => {
+    readEd(); const { h, src } = SHEET, r = RT(), t = todayKey();
+    h.name = h.name.trim(); h.min = h.min.trim(); h.mins = clamp(Math.round(+h.mins) || 30, 1, 720);
+    if (!h.name) { toast('Give it a name'); return; }
+    if (!h.time) { toast('Pick a time'); return; }
+    if (!h.days.length) { toast('Pick at least one day'); return; }
+    if (!src) r.blocks.push({ ...h, from: t > r.start ? t : r.start });
+    else if (src.from < t && src.days.slice().sort().join() !== h.days.slice().sort().join()) {
+      // Changing days only affects today onward, so past days keep their record.
+      const id = uid(), d = S.days[t]; src.to = t; r.blocks.push({ ...h, id, from: t });
+      for (const f of ['rt', 'rtt', 'rtp']) if (d?.[f]?.[src.id]) { d[f][id] = d[f][src.id]; delete d[f][src.id]; }
+    } else Object.assign(src, h);
+    save(); rtEditSheet(); toast('Saved');
+  },
+  rtBDel: () => { const { src } = SHEET, r = RT(), t = todayKey(); if (!confirm(`Remove "${src.name}" from today on?`)) return; if (src.from < t) src.to = t; else r.blocks = r.blocks.filter(b => b.id !== src.id); save(); rtEditSheet(); },
+  rtDelete: () => { if (!confirm('Delete this routine and its calendar? Your habits and journal stay.')) return; S.routine = null; Object.values(S.days).forEach(d => { delete d.rt; delete d.rtt; delete d.rtp; }); UI.rtDay = null; save(); closeSheet(); },
+  rtAgain: () => { const r = RT(), start = rtNextMonday(); r.blocks = r.blocks.filter(rtLive); r.start = start; r.blocks.forEach(b => b.from = start); UI.rtDay = null; save(); render(false); toast(`Next round starts ${fmtDate(start, true)}`); },
+  rtRemind: () => openSheet(`<h2>Calendar alerts</h2><div class="sub mb">This makes a calendar file with every block in your routine.</div>
+    <div class="card"><b>On your Mac</b><div class="sub" style="line-height:1.5">Open the file and add it to Calendar. If iCloud Calendar is on, the alerts reach your iPhone too.</div></div>
+    <div class="card"><b>From your iPhone</b><div class="sub" style="line-height:1.5">Pick Calendar if it's offered, or AirDrop the file to your Mac and open it there.</div></div>
+    <div class="sub">Changed your times? Delete the old events, then add the new file.</div>
+    <div class="sheet-actions"><button class="btn ghost" data-act="closeSheet">Close</button><button class="btn" data-act="rtIcs">Get calendar file</button></div>`),
+  rtIcs: () => rtShareIcs()
+};
+
 /* ---------- ME (settings) ---------- */
 VIEWS.me = () => {
   const s = S.settings, li = levelInfo();
@@ -998,7 +1211,7 @@ VIEWS.me = () => {
     <h2>Backup</h2><div class="card"><div class="sub mb">Data lives on this device only. Export a backup to move it to your laptop or a new phone, or just to stay safe.${s.lastBackup ? ' Last backup: ' + fmtDate(s.lastBackup.slice(0, 10), true) + '.' : ''}</div>
       <div class="row"><button class="btn grow" data-act="export">⬇ Export backup</button><button class="btn ghost grow" data-act="import">⬆ Import backup</button></div><input type="file" id="import-file" accept=".json,application/json" class="hidden"></div>
     <h2>Danger zone</h2><div class="card"><button class="btn danger block" data-act="resetAll">Erase everything</button></div>
-    <div class="sub" style="text-align:center;margin:20px 0">Daily Cadence v1.0 · made for consistency</div>`;
+    <div class="sub" style="text-align:center;margin:20px 0">Daily Cadence v1.1 · made for consistency</div>`;
 };
 function ranksSheet() {
   const li = levelInfo(), H = history();
@@ -1091,6 +1304,7 @@ function load2() { const d = defaults(); S.settings = { ...d.settings, ...S.sett
    ========================================================= */
 const ctxK = el => el.dataset.k || UI.date || todayKey();
 const ACT = {
+  ...ACT_RT,
   tab: el => { UI.tab = el.dataset.tab; if (SHEET) closeSheet(); render(false); window.scrollTo(0, 0); },
   closeSheet: () => closeSheet(),
   pickDay: el => { UI.date = el.dataset.k; if (!el.dataset.stay) { } render(); },
@@ -1217,6 +1431,7 @@ function onChange(e) {
   if (el.id === 'import-file' && el.files[0]) { importData(el.files[0]); el.value = ''; return; }
   if (!b) return;
   if (b === 'hval') { const h = habitById(el.dataset.h); const v = Math.max(0, parseFloat(el.value) || 0); setHabitVal(h, el.dataset.k, v, el); }
+  else if (b === 'rtStart') { const r = S.routine; if (!el.value || el.value < todayKey()) { toast('Pick today or later'); refreshSheet(); return; } r.start = el.value; r.blocks.forEach(x => x.from = el.value); UI.rtDay = null; save(); render(); }
   else if (b === 'budget') { S.settings.budget = Math.max(0, parseFloat(el.value) || 0); save(); render(); }
   else if (b === 'set') { const f = el.dataset.f; S.settings[f] = el.tagName === 'SELECT' ? +el.value : el.value; save(); if (f === 'rollover') UI.date = todayKey(); render(); }
 }
@@ -1228,6 +1443,7 @@ function boot() {
   load();
   applyTheme();
   UI.date = todayKey();
+  if (S.routine) UI.tab = 'routine';
   document.addEventListener('click', e => {
     const p = e.target.closest('[data-pin]'); if (p) { pinPress(p.dataset.pin); return; }
     const el = e.target.closest('[data-act]'); if (!el) return;
@@ -1243,12 +1459,17 @@ function boot() {
   if (window.matchMedia) matchMedia('(prefers-color-scheme: light)').addEventListener?.('change', () => S.settings.mode === 'auto' && applyTheme());
   // Re-check the date when returning to the app (day may have rolled over)
   let lastDay = todayKey();
-  const refreshDay = () => { const t = todayKey(); if (t !== lastDay) { if (UI.date === lastDay) UI.date = t; lastDay = t; render(); } };
+  const refreshDay = () => { const t = todayKey(); if (t !== lastDay) { if (UI.date === lastDay) UI.date = t; UI.rtDay = null; lastDay = t; render(); } };
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { hiddenAt = Date.now(); save(); }
     else { refreshDay(); if (S.settings.pin && Date.now() - hiddenAt > 60000 && hiddenAt) showLock('unlock'); }
   });
-  setInterval(() => { tickTimer(); refreshDay(); }, 1000);
+  let lastMin = new Date().getMinutes();
+  setInterval(() => {
+    tickTimer(); refreshDay();
+    const m = new Date().getMinutes();
+    if (m !== lastMin) { lastMin = m; if (UI.tab === 'routine' && !SHEET) render(); }
+  }, 1000);
   render(false);
   if (S.settings.pin) showLock('unlock');
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => { });
