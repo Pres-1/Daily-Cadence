@@ -2,7 +2,7 @@
 // Bump VERSION whenever you upload new app files so phones pick up the update.
 const VERSION = 'dc-v3';
 const FILES = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest',
-  './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
+  './fonts/figtree.woff2', './fonts/bricolage.woff2', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
