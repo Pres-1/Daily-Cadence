@@ -100,7 +100,7 @@ function defaults() {
         { label: 'Espresso shot', mg: 65 }, { label: 'Soda', mg: 35 }, { label: 'Tea', mg: 45 }
       ]
     },
-    habits: [], days: {}, todos: [], goals: [], reviews: {}, timer: null, routine: null
+    habits: [], days: {}, todos: [], goals: [], reviews: {}, timer: null, routine: null, shifts: {}
   };
 }
 function seed() {
@@ -128,7 +128,7 @@ function load() {
   const d = defaults();
   S.settings = { ...d.settings, ...S.settings };
   for (const k of ['habits', 'todos', 'goals']) if (!Array.isArray(S[k])) S[k] = [];
-  for (const k of ['days', 'reviews']) if (!S[k] || typeof S[k] !== 'object') S[k] = {};
+  for (const k of ['days', 'reviews', 'shifts']) if (!S[k] || typeof S[k] !== 'object') S[k] = {};
   if (!S.startKey) S.startKey = todayKey();
 }
 let saveTimer = null;
@@ -175,6 +175,7 @@ function weeklyCount(h, k) {
 function isWorkDay(k) {
   const d = S.days[k];
   if (d && d.work != null) return d.work;
+  if (S.shifts?.[k]) return S.shifts[k].length > 0;
   return S.settings.workDays.includes(dow(k));
 }
 function dayEval(k) {
@@ -1067,13 +1068,115 @@ function bigText(s) {
 const heroBar = pct => `<div class="hc-p"><i style="width:${clamp(pct, 0, 100)}%"></i></div>`;
 const heroCard = (l, r, big, body = '', cls = '') => `<section class="hc ${cls}"><div class="hc-t"><span>${l}</span><span>${r}</span></div>${big == null ? '' : bigText(big)}${body}</section>`;
 
+/* ---------- WORK SHIFTS ----------
+   S.shifts = { 'YYYY-MM-DD': [{ s: 'HH:MM', e: 'HH:MM' }] }   an empty list means a known day off
+   S.days[k].rtk = { blockId: 'HH:MM' }                         overlap the user chose to keep at that time */
+const shOn = k => (S.shifts[k] || []).map(x => { const s = rtMin(x.s); let e = rtMin(x.e); if (e <= s) e += 1440; return { s, e }; }).sort((a, b) => a.s - b.s);
+const shTxt = w => `${rtClock(w.s)} to ${rtClock(w.e)}`;
+/* Reads "2026-12-28 16:00-22:00; 2026-12-29 off" and also "Mon 12/28 4pm-10pm". Never guesses: unclear lines come back in bad. */
+function shParse(text) {
+  const t = todayKey(), out = {}, bad = [], p2 = n => String(n).padStart(2, '0');
+  const mkKey = (y, m, d) => { const x = new Date(y, m - 1, d, 12); return x.getMonth() === m - 1 && x.getDate() === d ? `${y}-${p2(m)}-${p2(d)}` : null; };
+  const near = (m, d) => { const y = +t.slice(0, 4); return [y - 1, y, y + 1].map(v => mkKey(v, m, d)).filter(Boolean).sort((a, b) => Math.abs(diffDays(t, a)) - Math.abs(diffDays(t, b)))[0] || null; };
+  const clock = (h, m, ap) => { h = +h; m = +(m || 0); if (m > 59) return null; if (ap) { if (h < 1 || h > 12) return null; h = h % 12 + (ap[0] === 'p' ? 12 : 0); } else if (h > 23) return null; return `${p2(h)}:${p2(m)}`; };
+  text.replace(/^\s*shifts\b:?/i, '').split(/[;\n]+/).map(x => x.trim()).filter(Boolean).forEach(line => {
+    let rest = line.toLowerCase().replace(/[–—]/g, '-'), k = null, m;
+    const wd = rest.match(/^(sun|mon|tue|wed|thu|fri|sat)[a-z]*\.?,?\s*/); if (wd) rest = rest.slice(wd[0].length);
+    if ((m = rest.match(/^(\d{4})-(\d\d)-(\d\d)/))) k = mkKey(+m[1], +m[2], +m[3]);
+    else if ((m = rest.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{4}|\d\d))?(?!\d)/))) k = m[3] ? mkKey(+m[3] + (m[3].length === 2 ? 2000 : 0), +m[1], +m[2]) : near(+m[1], +m[2]);
+    else if ((m = rest.match(/^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?!\d|:)/))) k = near('janfebmaraprmayjunjulaugsepoctnovdec'.indexOf(m[1]) / 3 + 1, +m[2]);
+    else if (wd) { m = ['']; k = t; while (DOW[dow(k)].toLowerCase() !== wd[1]) k = addDays(k, 1); }
+    if (!k || (wd && DOW[dow(k)].toLowerCase() !== wd[1])) { bad.push(line); return; }
+    rest = rest.slice(m[0].length).replace(/^[\s:,]+/, '').trim();
+    if (/^off\b/.test(rest)) { out[k] ||= []; return; }
+    const got = [], parts = rest.split(/\s*(?:,|&|\band\b)\s*/).filter(Boolean);
+    const ok = parts.length && parts.every(x => {
+      const r = x.match(/^(\d{1,2})(?::(\d\d))?\s*(am?|pm?)?\s*(?:-|to)\s*(\d{1,2})(?::(\d\d))?\s*(am?|pm?)?$/); if (!r) return false;
+      let [, h1, m1, a1, h2, m2, a2] = r;
+      if (!a1 && !a2 && !(m1 && m2)) return false;
+      if (a1 && !a2) return false;
+      if (!a1 && a2) { const v = +h1 % 12 * 60 + +(m1 || 0), w = +h2 % 12 * 60 + +(m2 || 0); a1 = v < w ? a2 : a2[0] === 'p' ? 'am' : 'pm'; }
+      const s = clock(h1, m1, a1), e = clock(h2, m2, a2); if (!s || !e || s === e) return false;
+      got.push({ s, e }); return true;
+    });
+    if (ok) out[k] = (out[k] || []).concat(got); else bad.push(line);
+  });
+  return { out, bad };
+}
+/* Must-dos that land inside a shift and aren't done or already accepted */
+const shHit = (k, s, mins, pad = 0) => shOn(k).find(w => s < w.e + pad && s + mins > w.s - pad);
+function shClashes() {
+  if (!RT()) return [];
+  const t = todayKey(), res = [];
+  Object.keys(S.shifts).filter(k => k >= t).sort().forEach(k => rtOn(k).forEach(b => {
+    const at = rtTime(b, k), w = shHit(k, rtMin(at), b.mins);
+    if (w && !rtLog(b, k) && S.days[k]?.rtk?.[b.id] !== at) res.push({ k, b, w, to: shFree(b, k) });
+  }));
+  return res;
+}
+/* Closest open time that day: 15 minutes clear of work, not on top of another must-do, between 7 AM and midnight */
+function shFree(b, k) {
+  const at = rtMin(rtTime(b, k)), lo = Math.max(420, k === todayKey() ? rtNow() : 0);
+  const blocks = rtOn(k).filter(x => x.id !== b.id).map(x => { const s = rtMin(rtTime(x, k)); return { s, e: s + x.mins }; });
+  let best = null;
+  for (let s = Math.ceil(lo / 15) * 15; s + b.mins <= 1440; s += 15) if (!shHit(k, s, b.mins, 15) && !blocks.some(x => s < x.e && s + b.mins > x.s) && (best == null || Math.abs(s - at) < Math.abs(best - at))) best = s;
+  return best == null ? null : `${String(Math.floor(best / 60)).padStart(2, '0')}:${String(best % 60).padStart(2, '0')}`;
+}
+const shMoveTo = c => { const d = dayRec(c.k); d.rtt ||= {}; if (c.to === c.b.time) delete d.rtt[c.b.id]; else d.rtt[c.b.id] = c.to; };
+const shBanner = () => { const n = shClashes().length; return n ? `<button class="rt-y" data-act="shFix">${n} must-do${n > 1 ? 's overlap' : ' overlaps'} work. Pick new times.</button>` : ''; };
+const shRow = w => `<div class="rt-row work"><span class="rt-t">${rtClock(w.s).replace(/ [AP]M/, '')}</span><button class="rt-b" data-act="shSheet"><span class="rt-n">Work</span><span class="rt-s">Until ${rtClock(w.e)}</span></button></div>`;
+/* Must-dos and shifts together, in time order */
+const rtItems = k => [...rtOn(k).map(b => { const s = rtMin(rtTime(b, k)); return { b, s, e: s + b.mins }; }), ...shOn(k).map(w => ({ w, s: w.s, e: w.e }))].sort((a, b) => a.s - b.s);
+function shSheet() {
+  const re = () => {
+    const t = todayKey(), ks = Object.keys(S.shifts).filter(k => k >= t && S.shifts[k].length).sort();
+    $('#sheet').innerHTML = `<div class="grab"></div><h2>Work shifts</h2><div class="sub">Send Claude a screenshot of your schedule, then paste the code it gives you here.</div>
+      <label class="f" for="sh-in">Shift code</label><textarea id="sh-in" rows="4" placeholder="Paste it here, or type shifts like: Mon 12/28 4pm-10pm"></textarea>
+      <button class="btn block mt" data-act="shRead">Read shifts</button>
+      <label class="f">Coming up</label>${ks.length ? ks.map(k => shOn(k).map((w, i) => `<div class="lg"><div class="grow"><b>${fmtDate(k, true)}</b><div class="sub">${shTxt(w)}</div></div><button class="icon-btn" aria-label="Remove shift on ${fmtDate(k, true)}" data-act="shDel" data-k="${k}" data-v="${i}">✕</button></div>`).join('')).join('') : '<div class="empty">No shifts added yet.</div>'}
+      <div class="sheet-actions"><button class="btn ghost" data-act="closeSheet">Close</button></div>`;
+  };
+  openSheet('', { re }); re();
+}
+function shCheck({ out, bad }) {
+  const t = todayKey(), ks = Object.keys(out).sort(), use = ks.filter(k => k >= t), old = ks.length - use.length;
+  openSheet(`<h2>Check your shifts</h2><div class="sub">${use.length ? 'Make sure these match your schedule. Saving replaces what was there on these dates.' : 'There are no upcoming dates in that code.'}</div>
+    <div class="mt">${use.map(k => `<div class="lg"><div class="grow"><b>${fmtDate(k, true)}</b></div><span>${out[k].length ? out[k].map(x => { const s = rtMin(x.s); let e = rtMin(x.e); if (e <= s) e += 1440; return shTxt({ s, e }); }).join('<br>') : 'Off'}</span></div>`).join('')}</div>
+    ${old ? `<div class="sub mt">Skipping ${old} date${old > 1 ? 's' : ''} already past.</div>` : ''}
+    ${bad.length ? `<div class="banner bad mt"><div><b>Couldn't read:</b><br>${bad.map(esc).join('<br>')}</div></div>` : ''}
+    <div class="sheet-actions"><button class="btn ghost" data-act="shSheet">Back</button>${use.length ? '<button class="btn" data-act="shSave">Save shifts</button>' : ''}</div>`, { out: Object.fromEntries(use.map(k => [k, out[k]])) });
+}
+function shFixSheet() {
+  const re = () => {
+    const c = shClashes(); if (!c.length) { closeSheet(); toast('No overlaps left'); return; }
+    SHEET.c = c;
+    $('#sheet').innerHTML = `<div class="grab"></div><h2>Overlaps with work</h2><div class="sub">Nothing moves until you say so. A move only changes that one day.</div>
+      <div class="mt">${c.map((x, i) => `<div class="card"><b>${esc(x.b.name)}, ${fmtDate(x.k, true)}</b><div class="sub">Set for ${rtClock(rtMin(rtTime(x.b, x.k)))}. You work ${shTxt(x.w)}.</div>
+        ${x.to ? `<button class="btn block mt" data-act="shMove" data-v="${i}">Move to ${rtClock(rtMin(x.to))}</button>` : `<div class="sub mt">There's no open slot between 7 AM and midnight.${x.b.min ? ` The minimum still counts: ${esc(x.b.min)}.` : ''}</div>`}
+        <div class="row mt"><button class="btn ghost grow" data-act="rtSheet" data-b="${x.b.id}" data-k="${x.k}">Other time</button><button class="btn ghost grow" data-act="shKeep" data-v="${i}">Keep it</button></div></div>`).join('')}</div>
+      <div class="sheet-actions"><button class="btn ghost" data-act="closeSheet">Later</button>${c.filter(x => x.to).length > 1 ? '<button class="btn" data-act="shMoveAll">Move all</button>' : ''}</div>`;
+  };
+  openSheet('', { re }); re();
+}
+const ACT_SH = {
+  shSheet: () => shSheet(),
+  shRead: () => { const v = $('#sh-in').value.trim(); if (!v) { toast('Paste your shift code first'); return; } shCheck(shParse(v)); },
+  shSave: () => { Object.assign(S.shifts, SHEET.out); save(); sfx('tap'); if (shClashes().length) shFixSheet(); else { closeSheet(); toast('Shifts saved'); } },
+  shDel: el => { const k = el.dataset.k, w = shOn(k)[+el.dataset.v]; S.shifts[k] = S.shifts[k].filter(x => rtMin(x.s) !== w.s); if (!S.shifts[k].length) delete S.shifts[k]; save(); refreshSheet(); },
+  shFix: () => shFixSheet(),
+  shMove: el => { shMoveTo(SHEET.c[+el.dataset.v]); save(); sfx('tap'); refreshSheet(); },
+  // Recheck after each move, so two must-dos never land on the same slot
+  shMoveAll: () => { let c, n = 0; while ((c = shClashes().find(x => x.to)) && n < 200) { shMoveTo(c); n++; } save(); sfx('tap'); toast(`Moved ${n}`); refreshSheet(); },
+  shKeep: el => { const c = SHEET.c[+el.dataset.v], d = dayRec(c.k); (d.rtk ||= {})[c.b.id] = rtTime(c.b, c.k); save(); refreshSheet(); }
+};
+
 /* ---------- routine: day view ---------- */
 const RT_TXT = { full: 'Done', min: 'Minimum done', miss: 'Missed', next: '', now: 'Now', late: 'Overdue' };
 const rtColor = b => 'c' + (Math.max(0, RT().blocks.filter(x => x.name).findIndex(x => x.name === b.name)) % 4);
 const rtDo = (b, k, v, label, cls = '') => `<button class="${cls}" data-act="rtMark" data-b="${b.id}" data-k="${k}" data-v="${v}">${label}</button>`;
 function rtRow(b, k) {
   const st = rtState(b, k), done = st === 'full' || st === 'min', moved = S.days[k]?.rtt?.[b.id];
-  return `<div class="rt-row ${st} ${rtColor(b)}"><span class="rt-t">${rtClock(rtMin(rtTime(b, k))).replace(/ [AP]M/, '')}</span><button class="rt-b" data-act="rtSheet" data-b="${b.id}" data-k="${k}"><span class="rt-n">${emo(b.emoji)} ${esc(b.name)}${moved ? '<small>Moved today</small>' : ''}</span><span class="rt-s">${done || st === 'late' || st === 'miss' ? RT_TXT[st] : rtLen(b.mins)}</span></button></div>`;
+  return `<div class="rt-row ${st} ${rtColor(b)}"><span class="rt-t">${rtClock(rtMin(rtTime(b, k))).replace(/ [AP]M/, '')}</span><button class="rt-b" data-act="rtSheet" data-b="${b.id}" data-k="${k}"><span class="rt-n">${emo(b.emoji)} ${esc(b.name)}${moved ? '<small>Moved this day</small>' : ''}</span><span class="rt-s">${done || st === 'late' || st === 'miss' ? RT_TXT[st] : rtLen(b.mins)}</span></button></div>`;
 }
 const rtOpen = (from, to) => `<div class="rt-row"><span class="rt-t">${rtClock(from).replace(/ [AP]M/, '')}</span><div class="rt-gap">Open time, ${rtLen(to - from)}</div></div>`;
 /* What the big card shows: what's on now, else the latest overdue block, else open time. */
@@ -1081,7 +1184,8 @@ function rtFocus(k) {
   const list = rtOn(k), n = rtNow();
   const now = list.find(b => rtState(b, k) === 'now'), late = list.filter(b => rtState(b, k) === 'late').pop();
   if (now || late) return { b: now || late, late: !now };
-  return { next: list.find(b => rtState(b, k) === 'next') || null, n };
+  const w = shOn(k).find(x => x.s <= n && n < x.e), soon = shOn(k).find(x => x.s > n);
+  return { next: list.find(b => rtState(b, k) === 'next') || null, n, w, soon };
 }
 function rtHero(k) {
   const f = rtFocus(k), list = rtOn(k), kept = list.filter(b => rtLog(b, k)).length, last = UI.rtLast, lb = last && last.k === k && RT().blocks.find(b => b.id === last.id);
@@ -1092,21 +1196,23 @@ function rtHero(k) {
       `<div class="hc-n"><b>${mins >= 60 ? rtLen(mins) : mins}</b> ${mins >= 60 ? '' : mins === 1 ? 'minute ' : 'minutes '}${f.late ? 'late' : 'left'}</div>${heroBar(f.late ? 100 : (n - s) / b.mins * 100)}
       ${rtDo(b, k, 'full', 'I did it', 'hc-m')}${b.min ? rtDo(b, k, 'min', `Rough day: ${esc(b.min)}`, 'hc-q') : ''}`, rtColor(b));
   }
-  if (f.next) return heroCard('Now', `Until ${rtClock(rtMin(rtTime(f.next, k)))}`, 'Open time', `<p>Nothing you have to do until ${esc(f.next.name)}.</p><div class="hc-f"><span>${kept} of ${list.length} done</span>${undo}</div>`, 'calm');
-  return heroCard('Today', list.length ? `${kept} of ${list.length} done` : '', list.length ? 'All done' : 'Day off', `<p>The rest of the day is yours.</p>${undo ? `<div class="hc-f"><span></span>${undo}</div>` : ''}`, 'calm');
+  const nx = f.next && rtMin(rtTime(f.next, k)), tail = `<div class="hc-f"><span>${list.length ? `${kept} of ${list.length} done` : ''}</span>${undo}</div>`;
+  if (f.w) return heroCard('Now', `Until ${rtClock(f.w.e)}`, 'At work', `<p>${f.next ? `${esc(f.next.name)} is at ${rtClock(nx)}.` : 'No must-dos left today.'}</p>${heroBar((f.n - f.w.s) / (f.w.e - f.w.s) * 100)}${tail}`, 'calm');
+  if (f.next || (f.soon && !list.length)) { const wk = f.soon && (!f.next || f.soon.s < nx); return heroCard('Now', `Until ${rtClock(wk ? f.soon.s : nx)}`, 'Open time', `<p>${wk ? `Then work until ${rtClock(f.soon.e)}.` : `Nothing you have to do until ${esc(f.next.name)}.`}</p>${tail}`, 'calm'); }
+  return heroCard('Today', list.length ? `${kept} of ${list.length} done` : '', list.length ? 'All done' : 'Day off', `<p>${f.soon ? `Work is at ${rtClock(f.soon.s)}. The rest is yours.` : 'The rest of the day is yours.'}</p>${undo ? `<div class="hc-f"><span></span>${undo}</div>` : ''}`, 'calm');
 }
 function rtDayView(k) {
-  const list = rtOn(k), f = rtFocus(k), n = rtNow(), H = rtHero(k);
+  const f = rtFocus(k), n = rtNow(), H = rtHero(k);
   const old = UI.flip; UI.flip = null;
   const big = `<div class="tilt"><div class="tilt-in">${old && fx3d() ? `<div class="flip"><div class="ff" inert>${old}</div><div class="fb">${H}</div></div>` : H}</div></div>`;
   let out = '', end = null, placed = false;
   const put = () => { if (!placed) { out += big; placed = true; } };
-  list.forEach(b => {
-    const s = rtMin(rtTime(b, k)), isF = f.b && f.b.id === b.id;
-    if (!f.b && !placed && (s > n || !f.next) && (f.next ? rtState(b, k) === 'next' : false)) put();
-    else if (end != null && s - end >= 60 && !(f.b && isF)) out += rtOpen(end, s);
-    if (isF) put(); else out += rtRow(b, k);
-    end = Math.max(end ?? 0, s + b.mins);
+  rtItems(k).forEach(({ b, w, s, e }) => {
+    const isF = b ? f.b === b : !!f.w && f.w.s === w.s;
+    if (!f.b && !f.w && !placed && s > n && !(b && rtLog(b, k))) put();
+    else if (end != null && s - end >= 60 && !isF) out += rtOpen(end, s);
+    if (isF) put(); else out += b ? rtRow(b, k) : shRow(w);
+    end = Math.max(end ?? 0, e);
   });
   put();
   return out;
@@ -1119,8 +1225,8 @@ VIEWS.routine = () => {
   const y = addDays(t, -1), missed = rtOn(y).filter(b => !rtLog(b, y)).length;
   const sub = over ? `${r.len} days finished` : ahead ? `Starts ${fmtDate(r.start, true)}` : `Day ${diffDays(r.start, t) + 1} of ${r.len}`;
   const head = `<div class="rt-head"><div><h1>${month ? r.len + ' days' : parseKey(t).toLocaleDateString('en-US', { weekday: 'long' })}</h1><div class="sub">${sub}${!over && !ahead && rtOn(t).length && r.free.includes(dow(t)) ? ' · Free day' : ''}</div></div>
-    <div class="seg2"><button class="${month ? '' : 'on'}" data-act="rtView" data-v="day">Day</button><button class="${month ? 'on' : ''}" data-act="rtView" data-v="month">${r.len} days</button></div></div>${lookBanner()}`;
-  const foot = `<div class="rt-foot"><button class="btn ghost" data-act="rtEdit">Edit routine</button><button class="btn ghost" data-act="rtRemind">Calendar alerts</button></div>`;
+    <div class="seg2"><button class="${month ? '' : 'on'}" data-act="rtView" data-v="day">Day</button><button class="${month ? 'on' : ''}" data-act="rtView" data-v="month">${r.len} days</button></div></div>${lookBanner()}${over ? '' : shBanner()}`;
+  const foot = `<div class="rt-foot"><button class="btn ghost" data-act="rtEdit">Edit routine</button><button class="btn ghost" data-act="rtRemind">Calendar alerts</button><button class="btn ghost wide" data-act="shSheet">Work shifts</button></div>`;
   if (month) {
     const T = rtTotals();
     return `${head}<div class="sub mt">${T.due ? `${T.kept} of ${T.due} blocks kept` : 'Nothing to count yet'}</div>
@@ -1130,7 +1236,7 @@ VIEWS.routine = () => {
       ${T.due ? `<div class="card mt">${Object.entries(T.per).map(([n, p]) => `<div class="list-item"><span class="grow">${esc(n)}</span><b>${p.kept} of ${p.due}</b></div>`).join('')}</div>` : ''}${foot}`;
   }
   if (over) { const T = rtTotals(); return `${head}<div class="mt"></div>${heroCard('Finished', '', `${T.kept} of ${T.due} kept`, `<p>${T.full} full, ${T.min} minimum.</p>${heroBar(T.due ? T.kept / T.due * 100 : 0)}<button class="hc-m" data-act="rtAgain">Run another ${r.len} days</button><button class="hc-q" data-act="rtView" data-v="month">See the whole build</button>`)}${foot}`; }
-  if (ahead) { const d = diffDays(t, r.start); return `${head}<div class="mt"></div>${heroCard('Your routine', '', d === 1 ? 'Starts tomorrow' : `Starts in ${d} days`, `<p>This is what ${fmtDate(r.start, true)} looks like. Change anything before then.</p><button class="hc-m" data-act="rtEdit">Edit routine</button>`)}<div class="mt"></div>${rtOn(r.start).map(b => rtRow(b, r.start)).join('')}${foot}`; }
+  if (ahead) { const d = diffDays(t, r.start); return `${head}<div class="mt"></div>${heroCard('Your routine', '', d === 1 ? 'Starts tomorrow' : `Starts in ${d} days`, `<p>This is what ${fmtDate(r.start, true)} looks like. Change anything before then.</p><button class="hc-m" data-act="rtEdit">Edit routine</button>`)}<div class="mt"></div>${rtItems(r.start).map(x => x.b ? rtRow(x.b, r.start) : shRow(x.w)).join('')}${foot}`; }
   return `${head}${missed ? `<button class="rt-y" data-act="rtDay" data-k="${y}">Yesterday: ${missed} not checked off. Last chance today.</button>` : ''}<div class="rt-list">${rtDayView(t)}</div>${foot}`;
 };
 function rtSheet(bid, k) {
@@ -1155,6 +1261,7 @@ function rtLogSheet(k0) {
     const facts = k > t || k < S.startKey ? [] : [e.has && `${e.done} of ${e.total} habits done`, studyHours(k) > 0 && `${fmtMin(studyHours(k) * 60)} of study`, d.mood && `Mood: ${MOODS[d.mood - 1]}`, daySpend(k) > 0 && `Spent ${money(daySpend(k))}`].filter(Boolean);
     $('#sheet').innerHTML = `<div class="grab"></div><div class="row between"><button class="icon-btn" aria-label="Day before" data-act="rtStep" data-v="-1" ${k <= r.start ? 'disabled style="opacity:.3"' : ''}>‹</button><div style="text-align:center"><h2 style="margin:0">${fmtDate(k, true)}</h2><div class="sub">Day ${diffDays(r.start, k) + 1} · ${list.length ? `${kept} of ${list.length} kept` : 'Nothing scheduled'}</div></div><button class="icon-btn" aria-label="Day after" data-act="rtStep" data-v="1" ${k >= rtEnd() ? 'disabled style="opacity:.3"' : ''}>›</button></div>
       <div class="mt">${list.map(line).join('')}</div>
+      ${shOn(k).length ? `<div class="sub mt">Work: ${shOn(k).map(shTxt).join(', ')}</div>` : ''}
       ${facts.length ? `<div class="sub mt">${facts.join(' · ')}</div>` : ''}
       ${j.best ? `<div class="lg-j"><span class="sub">Best part</span>${esc(j.best)}</div>` : ''}${j.wrong ? `<div class="lg-j"><span class="sub">What went wrong</span>${esc(j.wrong)}</div>` : ''}
       <div class="sheet-actions">${k <= t ? `<button class="btn ghost" data-act="goJournal" data-k="${k}">Open journal</button>` : ''}<button class="btn" data-act="closeSheet">Close</button></div>`;
@@ -1261,11 +1368,13 @@ function rtIcs() {
   r.blocks.filter(rtLive).forEach(b => {
     let k = first; while (k <= rtEnd() && !b.days.includes(dow(k))) k = addDays(k, 1);
     if (k > rtEnd()) return;
-    const s = rtMin(b.time), sh = Math.floor(s / 1440);
+    const s = rtMin(b.time), sh = Math.floor(s / 1440), mv = [];
+    for (let q = k; q <= rtEnd(); q = addDays(q, 1)) if (b.days.includes(dow(q)) && S.days[q]?.rtt?.[b.id]) mv.push(q);
+    const info = [`SUMMARY:${x(b.emoji + ' ' + b.name)}`, ...(b.min ? [`DESCRIPTION:${x('Rough day? Minimum: ' + b.min)}`] : []), 'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${x(b.name)}`, 'TRIGGER:-PT10M', 'END:VALARM', 'END:VEVENT'];
     out.push('BEGIN:VEVENT', `UID:${b.id}-${r.start}@daily-cadence`, `DTSTAMP:${stamp}`, `SEQUENCE:${Math.floor(Date.now() / 60000) % 1e8}`, `DTSTART:${at(k, s)}`, `DURATION:PT${b.mins}M`,
       `RRULE:FREQ=WEEKLY;BYDAY=${b.days.map(d => D[(d + sh) % 7]).join(',')};UNTIL=${at(rtEnd(), 1439 + sh * 1440)}`,
-      `SUMMARY:${x(b.emoji + ' ' + b.name)}`, ...(b.min ? [`DESCRIPTION:${x('Rough day? Minimum: ' + b.min)}`] : []),
-      'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${x(b.name)}`, 'TRIGGER:-PT10M', 'END:VALARM', 'END:VEVENT');
+      ...mv.map(q => `EXDATE:${at(q, s)}`), ...info);
+    mv.forEach(q => out.push('BEGIN:VEVENT', `UID:${b.id}-${q}-moved@daily-cadence`, `DTSTAMP:${stamp}`, `DTSTART:${at(q, rtMin(rtTime(b, q)))}`, `DURATION:PT${b.mins}M`, ...info));
   });
   return out.concat('END:VCALENDAR', '').join('\r\n');
 }
@@ -1307,7 +1416,7 @@ const ACT_RT = {
     save(); rtEditSheet(); toast('Saved');
   },
   rtBDel: () => { const { src } = SHEET, r = RT(), t = todayKey(); if (!confirm(`Remove "${src.name}" from today on?`)) return; if (src.from < t) src.to = t; else r.blocks = r.blocks.filter(b => b.id !== src.id); save(); rtEditSheet(); },
-  rtDelete: () => { if (!confirm('Delete this routine and its calendar? Your habits and journal stay.')) return; S.routine = null; Object.values(S.days).forEach(d => { delete d.rt; delete d.rtt; delete d.rtp; delete d.rtd; }); save(); closeSheet(); },
+  rtDelete: () => { if (!confirm('Delete this routine and its calendar? Your habits and journal stay.')) return; S.routine = null; Object.values(S.days).forEach(d => { delete d.rt; delete d.rtt; delete d.rtp; delete d.rtd; delete d.rtk; }); save(); closeSheet(); },
   rtAgain: () => { const r = RT(), start = rtNextMonday(); r.blocks = r.blocks.filter(rtLive); r.start = start; r.blocks.forEach(b => b.from = start); save(); render(false); toast(`Next round starts ${fmtDate(start, true)}`); },
   rtRemind: () => openSheet(`<h2>Calendar alerts</h2><div class="sub mb">This makes a calendar file with every block in your routine.</div>
     <div class="card"><b>On your Mac</b><div class="sub" style="line-height:1.5">Open the file and add it to Calendar. If iCloud Calendar is on, the alerts reach your iPhone too.</div></div>
@@ -1336,6 +1445,7 @@ VIEWS.me = () => {
       <div class="set-row"><div><div class="sl">In-app nudges</div><div class="ss">Banners for streak risk, time left, budget, reviews</div></div><button class="toggle ${s.nudges ? 'on' : ''}" data-act="setToggle" data-f="nudges"></button></div>
       <div class="set-row"><div><div class="sl">iPhone reminders</div><div class="ss">Get real notifications with the Shortcuts app</div></div><button class="btn ghost sm" data-act="reminderHelp">Set up</button></div></div>
     <h2>Rules</h2><div class="card">
+      <div class="set-row"><div><div class="sl">Work shifts</div><div class="ss">Paste your schedule. Days with a shift count as work days.</div></div><button class="btn ghost sm" data-act="shSheet">Open</button></div>
       <div class="set-row"><div><div class="sl">Work-day Win rule</div><div class="ss">On work days, finish this % of habits (Extra not counted)</div></div><div class="stepper"><button data-act="workPct" data-v="-5">−</button><span class="val">${s.workPct}%</span><button data-act="workPct" data-v="5">+</button></div></div>
       <div class="set-row" style="display:block"><div class="sl">Usual work days</div><div class="ss" style="margin-bottom:8px">Auto-marks these as work days (you can still flip any day)</div><div class="daypick">${orderedDows().map(d => `<button class="${s.workDays.includes(d) ? 'on' : ''}" data-act="workDay" data-v="${d}">${DOW[d].slice(0, 2)}</button>`).join('')}</div></div>
       <div class="set-row"><div><div class="sl">Day resets at</div><div class="ss">Up late? Before this time still counts as yesterday</div></div><select data-bind="set" data-f="rollover" style="width:110px">${[0, 1, 2, 3, 4, 5, 6].map(h => `<option value="${h}" ${s.rollover === h ? 'selected' : ''}>${h === 0 ? 'Midnight' : h + ':00 AM'}</option>`).join('')}</select></div>
@@ -1349,7 +1459,7 @@ VIEWS.me = () => {
     <h2>Backup</h2><div class="card"><div class="sub mb">Data lives on this device only. Export a backup to move it to your laptop or a new phone, or just to stay safe.${s.lastBackup ? ' Last backup: ' + fmtDate(s.lastBackup.slice(0, 10), true) + '.' : ''}</div>
       <div class="row"><button class="btn grow" data-act="export">Export backup</button><button class="btn ghost grow" data-act="import">Import backup</button></div><input type="file" id="import-file" accept=".json,application/json" class="hidden"></div>
     <h2>Danger zone</h2><div class="card"><button class="btn danger block" data-act="resetAll">Erase everything</button></div>
-    <div class="sub" style="text-align:center;margin:20px 0">Daily Cadence v2.0 · made for consistency</div>`;
+    <div class="sub" style="text-align:center;margin:20px 0">Daily Cadence v2.1 · made for consistency</div>`;
 };
 function ranksSheet() {
   const li = levelInfo(), H = history();
@@ -1435,14 +1545,14 @@ function importData(file) {
   };
   r.readAsText(file);
 }
-function load2() { const d = defaults(); newLook(); S.settings = { ...d.settings, ...S.settings }; for (const k of ['habits', 'todos', 'goals']) if (!Array.isArray(S[k])) S[k] = []; for (const k of ['days', 'reviews']) if (!S[k]) S[k] = {}; if (!S.startKey) S.startKey = todayKey(); }
+function load2() { const d = defaults(); newLook(); S.settings = { ...d.settings, ...S.settings }; for (const k of ['habits', 'todos', 'goals']) if (!Array.isArray(S[k])) S[k] = []; for (const k of ['days', 'reviews', 'shifts']) if (!S[k]) S[k] = {}; if (!S.startKey) S.startKey = todayKey(); }
 
 /* =========================================================
    ACTIONS (event delegation)
    ========================================================= */
 const ctxK = el => el.dataset.k || UI.date || todayKey();
 const ACT = {
-  ...ACT_RT,
+  ...ACT_RT, ...ACT_SH,
   tab: el => { UI.tab = el.dataset.tab; if (SHEET) closeSheet(); render(false); window.scrollTo(0, 0); },
   closeSheet: () => closeSheet(),
   pickDay: el => { UI.date = el.dataset.k; if (!el.dataset.stay) { } render(); },

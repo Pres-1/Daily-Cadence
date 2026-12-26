@@ -331,6 +331,8 @@ body.light { --btnt: #fff; --tw: #2a3350; color-scheme: light; }
 .rt-s { font-size: 14px; flex: none; }
 .rt-row.full .rt-b, .rt-row.min .rt-b { background: var(--rd); color: var(--rdt); }
 .rt-row.late .rt-s { background: #c9211e; color: #fff; padding: 3px 10px; border-radius: 8px; }
+.rt-foot .wide { grid-column: 1 / -1; }
+.rt-row.work .rt-b { background: transparent; border: 2px solid var(--muted); }
 .rt-gap { flex: 1; min-height: 54px; border: 1px dashed var(--muted); border-radius: 14px; display: flex; align-items: center; justify-content: center; font-size: 15px; color: var(--muted); }
 .rt-y { display: block; width: 100%; min-height: 44px; margin-bottom: 12px; padding: 8px 14px; border-radius: 14px; border: 1px solid var(--muted); font-size: 14px; font-weight: 600; text-align: left; }
 .rt-foot { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 22px; }
